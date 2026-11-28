@@ -1,0 +1,13 @@
+{
+  "address": "0xEb97bf78b17BC9bdE4cEc955f27F95B14E221B6d",
+  "contract_address": "0x9ba341Ff2cC09Fe7c0B223e84DF16836261FFe36",
+  "network": "studionet",
+  "endpoint": "https://studio.genlayer.com/api",
+  "tx_hash": "0xcfcaf2c7cf3040fbc58ba526817477ede69db64bf422425e3f36fb6a06c6b3f7",
+  "constructor_args": [
+    1000,
+    2000,
+    10
+  ],
+  "wallet_source": "E:\\Contract Gen Layer\\work-reward-consensus\\.deploy_key"
+}

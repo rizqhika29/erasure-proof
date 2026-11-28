@@ -1,0 +1,3 @@
+[deployment]
+network = "studionet"
+contracts = ["erasure_proof.py"]
