@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """On-chain test suite for ErasureProof (studionet).
 
-Every public method is exercised against the deployed contract, including the
-error paths. The suite uses throw-away role accounts (controller / subject /
-outsider) so it can be re-run against the same deployment without collisions.
+Covers the steward-review fixes: every obligation is controller-authenticated
+and bound (subject, URL, marker, deadline, penalty) with replay protection; a
+successful penalty transfer can never be paid twice (confirm or disown, never
+re-emit); quotes must occur in the fetched text and inline markup cannot split
+a marker; unsupported matches stay indeterminate. Also checks the deadline
+exclusivity (verify after the deadline, stale release after deadline+grace).
 
 Usage:
     python test_deployed.py
@@ -22,13 +25,21 @@ ROOT = Path(__file__).resolve().parent
 DEPLOY_RECORD = ROOT / ".deploy_key"
 ENDPOINT = os.environ.get("GENLAYER_ENDPOINT", "https://studio.genlayer.com/api")
 
-WINDOW_LONG = 3600
-WINDOW_SHORT = 1
-PENALTY = 500
-PENALTY_SMALL = 300
-BOND = 5000
-TOP_UP = 1000
+MIN_BOND = 500
+MAX_PENALTY_BPS = 5000
+STALE_GRACE = 30
+SPLIT = os.environ.get(
+    "SPLIT_URL",
+    "https://raw.githubusercontent.com/rizqhika29/erasure-proof/main/fixtures/split.html",
+)
+CLEAN = os.environ.get(
+    "CLEAN_URL",
+    "https://raw.githubusercontent.com/rizqhika29/erasure-proof/main/fixtures/clean.html",
+)
+LABEL = "John Smith"
+MARKER = "john smith"
 
+START = time.time()
 PASSED = []
 FAILED = []
 
@@ -71,6 +82,11 @@ def execution_error(receipt):
     return ""
 
 
+def is_nonce_error(exc):
+    text = str(exc).lower()
+    return "noncetoolow" in text or "nonce too low" in text
+
+
 class Harness:
     def __init__(self, address, client):
         self.address = address
@@ -91,8 +107,6 @@ class Harness:
         )
 
     def write(self, function, args=None, value=0, account=None, expect_error=None):
-        # Studio's nonce view can lag a confirmed receipt; pace the writes so a
-        # stale nonce does not reject the next one.
         time.sleep(1.5)
         last = None
         for attempt in range(4):
@@ -104,8 +118,7 @@ class Harness:
                 break
             except Exception as exc:
                 last = exc
-                text = str(exc).lower()
-                if ("noncetoolow" in text or "nonce too low" in text) and attempt < 3:
+                if is_nonce_error(exc) and attempt < 3:
                     time.sleep(6 + attempt * 3)
                     continue
                 raise
@@ -131,10 +144,10 @@ def check(name, fn):
     try:
         detail = fn()
         PASSED.append(name)
-        print("PASS  %-46s %s" % (name, detail if detail is not None else ""), flush=True)
+        print("PASS  %-46s +%4ds %s" % (name, time.time() - START, detail if detail is not None else ""), flush=True)
     except Exception as exc:
         FAILED.append((name, repr(exc)))
-        print("FAIL  %-46s %s" % (name, str(exc)[:300]), flush=True)
+        print("FAIL  %-46s +%4ds %s" % (name, time.time() - START, str(exc)[:300]), flush=True)
 
 
 def eq(actual, expected, label=""):
@@ -142,297 +155,425 @@ def eq(actual, expected, label=""):
         raise AssertionError("%s expected %r, got %r" % (label, expected, actual))
 
 
+def wait_until(stamp, label, extra=4):
+    gap = int(stamp) + int(extra) - int(time.time())
+    if gap > 0:
+        print("      waiting %ds for %s ..." % (gap, label), flush=True)
+        time.sleep(gap + 0.5)
+
+
 def main():
     record = json.loads(DEPLOY_RECORD.read_text(encoding="utf-8"))
-    address = record["contract_address"]
+    address = os.environ.get("CONTRACT_ADDRESS") or record["contract_address"]
     key, source = find_private_key()
     signer = create_account(bytes.fromhex(key.removeprefix("0x")))
     client = create_client(chain=studionet, account=signer, endpoint=ENDPOINT)
     h = Harness(address, client)
 
-    controller = create_account()
-    subject = create_account()
-    outsider = create_account()
+    c1 = create_account()
+    c2 = create_account()
+    s1 = create_account()
+    s2 = create_account()
+    s3 = create_account()
+    s4 = create_account()
+    s5 = create_account()
+    x1 = create_account()
+    x2 = create_account()
 
     print("contract :", address)
     print("deployer :", signer.address)
-    print("roles    : controller=%s subject=%s outsider=%s" % (
-        controller.address, subject.address, outsider.address), flush=True)
+    print("fixtures :", SPLIT)
+    print("           ", CLEAN)
+    print("c1=%s c2=%s" % (c1.address, c2.address))
+    print("s1=%s s2=%s s3=%s" % (s1.address, s2.address, s3.address))
+    print("s4=%s s5=%s" % (s4.address, s5.address))
+    print("key from :", source, flush=True)
 
     state = {}
 
-    check("view: get_constants", lambda: eq(h.read("get_constants")["min_bond"], 1000))
-    check("view: stale grace constant", lambda: eq(
-        h.read("get_constants")["stale_grace_seconds"], 10))
-    check("view: retry delay constant", lambda: eq(
-        h.read("get_constants")["retry_delay_seconds"], 30))
-    check("view: get_case_count", lambda: isinstance(h.read("get_case_count"), int))
-    check("view: get_controller_count", lambda: isinstance(h.read("get_controller_count"), int))
+    def case_of(cid):
+        return h.read("get_case", [str(cid)])
 
-    def register():
-        h.write("register_controller", ["Acme Analytics"], value=BOND, account=controller)
-        rec = h.read("get_controller", [controller.address])
-        eq(rec["bond"], BOND, "bond")
-        eq(rec["name"], "Acme Analytics", "name")
-        return "bond=%s" % rec["bond"]
-    check("write: register_controller", register)
-    check("error: register twice", lambda: h.write(
-        "register_controller", ["Acme Again"], value=BOND, account=controller,
-        expect_error="already registered")["error"])
+    def controller_of(account):
+        return h.read("get_controller", [str(account.address)])
 
-    check("write: top_up_bond", lambda: eq(
-        h.write("top_up_bond", value=TOP_UP, account=controller) and
-        h.read("get_controller", [controller.address])["bond"], BOND + TOP_UP))
-    check("error: top_up without value", lambda: h.write(
-        "top_up_bond", value=0, account=controller, expect_error="positive"))
+    def bind(cid):
+        return h.read("get_case_binding", [str(cid)])
 
-    def open_case():
-        res = h.write(
-            "open_case",
-            [controller.address, "Alice Subject", "Example Domain",
-             "https://example.com", WINDOW_LONG, PENALTY],
-            account=subject,
-        )
-        case = h.read("get_case", [str(h.read("get_case_count") - 1)])
-        eq(case["state"], "open", "state")
-        eq(case["penalty"], PENALTY, "penalty")
-        eq(case["marker_found"], False, "initial marker_found")
-        state["case_a"] = case["case_id"]
-        return "case=%s" % case["case_id"]
-    check("write: open_case", open_case)
+    # -- meta views ---------------------------------------------------------
 
-    check("view: get_case_state", lambda: eq(h.read("get_case_state", [state["case_a"]]), "open"))
-    check("view: is_overdue (open)", lambda: eq(h.read("is_overdue", [state["case_a"]]), False))
-    check("view: get_claimable (open)", lambda: eq(h.read("get_claimable", [state["case_a"]]), 0))
-    check("view: get_available_bond", lambda: eq(h.read("get_available_bond", [controller.address]), BOND + TOP_UP - PENALTY))
+    check("view: get_constants", lambda: eq(
+        (h.read("get_constants")["min_bond"],
+         h.read("get_constants")["max_penalty_bps"],
+         h.read("get_constants")["stale_grace_seconds"],
+         h.read("get_constants")["MIN_QUOTE_CHARS"]),
+        (MIN_BOND, MAX_PENALTY_BPS, STALE_GRACE, 8)))
+    check("view: empty counters", lambda: eq(
+        (int(h.read("get_controller_count")), int(h.read("get_case_count")),
+         int(h.read("get_payout_count"))),
+        (0, 0, 0)))
+    check("view: zero accounting is balanced", lambda: eq(
+        (h.read("get_accounting")["received"], h.read("get_accounting")["balanced"]),
+        (0, True)))
+    check("view: unknown case is empty", lambda: eq(h.read("get_case", ["zzz"]), {}))
+    check("view: unknown controller is empty", lambda: eq(h.read("get_controller", [str(x1.address)]), {}))
 
-    check("error: open with unknown controller", lambda: h.write(
-        "open_case", [outsider.address, "Bob", "SECRET-1", "https://example.com", 60, 10],
-        account=subject, expect_error="not registered"))
-    check("error: open with bad url", lambda: h.write(
-        "open_case", [controller.address, "Bob", "SECRET-1", "ftp://example.com", 60, 10],
-        account=subject, expect_error="http(s)"))
-    check("error: open with short marker", lambda: h.write(
-        "open_case", [controller.address, "Bob", "ab", "https://example.com", 60, 10],
-        account=subject, expect_error="marker length"))
-    check("error: open with zero window", lambda: h.write(
-        "open_case", [controller.address, "Bob", "SECRET-1", "https://example.com", 0, 10],
-        account=subject, expect_error="window_seconds"))
-    check("error: penalty above bond cap", lambda: h.write(
-        "open_case", [controller.address, "Bob", "SECRET-1", "https://example.com", 60, 4000],
-        account=subject, expect_error="penalty cap"))
-    check("error: controller as subject", lambda: h.write(
-        "open_case", [controller.address, "Bob", "SECRET-1", "https://example.com", 60, 10],
-        account=controller, expect_error="cannot be the data subject"))
+    # -- registration and bond authentication ------------------------------
 
-    check("write: record_remediation", lambda: eq(
-        h.write("record_remediation", [state["case_a"], "Purged the CRM export and the marketing list."],
-                account=controller) and
-        h.read("get_case", [state["case_a"]])["remediation_note"],
-        "Purged the CRM export and the marketing list."))
-    check("error: remediation by non-controller", lambda: h.write(
-        "record_remediation", [state["case_a"], "not mine"], account=subject,
-        expect_error="only the controller"))
+    check("error: top up before registration", lambda: h.write(
+        "top_up_bond", [], value=100, account=x1, expect_error="controller is not registered"))
+    check("error: bond below minimum", lambda: h.write(
+        "register_controller", ["Example Foundation"], value=MIN_BOND - 1, account=c1,
+        expect_error="bond below minimum"))
+    check("error: controller name too short", lambda: h.write(
+        "register_controller", ["x"], value=MIN_BOND, account=c1,
+        expect_error="name length out of range"))
+    check("write: c1 registers with a 3000-unit bond", lambda: h.write(
+        "register_controller", ["Example Foundation"], value=3000, account=c1))
+    check("write: c2 registers with a 500-unit bond", lambda: h.write(
+        "register_controller", ["Second Controller"], value=500, account=c2))
+    check("error: duplicate registration", lambda: h.write(
+        "register_controller", ["Example Foundation"], value=MIN_BOND, account=c1,
+        expect_error="controller already registered"))
+    check("write: c1 tops up the bond", lambda: h.write(
+        "top_up_bond", [], value=1000, account=c1))
+    check("error: zero top up", lambda: h.write(
+        "top_up_bond", [], value=0, account=c1, expect_error="send a positive bond amount"))
+    check("state: controller bond book", lambda: eq(
+        (controller_of(c1)["bond"], controller_of(c1)["locked"], controller_of(c1)["available"]),
+        (4000, 0, 4000)))
+    check("accounting: initial receipts balanced", lambda: eq(
+        (h.read("get_accounting")["received"], h.read("get_accounting")["free_bonds"],
+         h.read("get_accounting")["balanced"]),
+        (4500, 4500, True)))
 
-    def verify_in_window():
-        res = h.write("verify_erasure", [state["case_a"]])
-        case = h.read("get_case", [state["case_a"]])
-        eq(case["state"], "open", "state")
-        eq(case["marker_found"], True, "marker_found")
-        if not case["evidence_excerpt"]:
-            raise AssertionError("no evidence excerpt recorded")
-        return "marker still exposed, checks=%s" % case["checks"]
-    check("write: verify_erasure (in window)", verify_in_window)
+    # -- open_case: validation, binding, replay ---------------------------
 
-    def cancel():
-        h.write("cancel_case", [state["case_a"]], account=subject)
-        eq(h.read("get_case_state", [state["case_a"]]), "cancelled")
-        eq(h.read("get_available_bond", [controller.address]), BOND + TOP_UP)
-        return "locked collateral released"
-    check("write: cancel_case", cancel)
-    check("error: verify a non-open case", lambda: h.write(
-        "verify_erasure", [state["case_a"]], expect_error="not open"))
-    check("error: cancel again", lambda: h.write(
-        "cancel_case", [state["case_a"]], account=subject, expect_error="not open"))
-    check("error: cancel by outsider", lambda: h.write(
-        "cancel_case", [state["case_a"]], account=outsider, expect_error="only the data subject"))
+    def open_case(subject, label, marker, url, window, penalty, account, expect_error=None):
+        return h.write("open_case", [str(subject.address), label, marker, url, window, penalty],
+                       account=account, expect_error=expect_error)
 
-    # --- violation flow: short window, marker still present --------------
-    def open_violation():
-        h.write(
-            "open_case",
-            [controller.address, "Alice Subject", "Example Domain", "https://example.com",
-             WINDOW_SHORT, PENALTY],
-            account=subject,
-        )
-        state["case_b"] = str(h.read("get_case_count") - 1)
-        return "case=%s" % state["case_b"]
-    check("write: open_case (short window)", open_violation)
+    check("error: unregistered controller opens a case", lambda: open_case(
+        s1, LABEL, MARKER, SPLIT, 60, 100, x1,
+        expect_error="controller is not registered"))
+    check("error: controller cannot be the subject", lambda: open_case(
+        c1, LABEL, MARKER, SPLIT, 60, 100, c1,
+        expect_error="controller cannot be the data subject"))
+    check("error: zero address subject", lambda: h.write(
+        "open_case", ["0x0000000000000000000000000000000000000000", LABEL, MARKER,
+                      SPLIT, 60, 100], account=c1,
+        expect_error="subject must not be the zero address"))
+    check("error: empty subject label", lambda: open_case(
+        s1, "  ", MARKER, SPLIT, 60, 100, c1,
+        expect_error="subject_label length out of range"))
+    check("error: marker too short", lambda: open_case(
+        s1, LABEL, "ab", SPLIT, 60, 100, c1,
+        expect_error="marker length out of range"))
+    check("error: marker too long", lambda: open_case(
+        s1, LABEL, "a" * 81, SPLIT, 60, 100, c1,
+        expect_error="marker length out of range"))
+    check("error: non http source url", lambda: open_case(
+        s1, LABEL, MARKER, "ftp://example.com/page", 60, 100, c1,
+        expect_error="http(s) URL"))
+    check("error: window below floor", lambda: open_case(
+        s1, LABEL, MARKER, SPLIT, 19, 100, c1,
+        expect_error="window_seconds out of range"))
+    check("error: zero penalty", lambda: open_case(
+        s1, LABEL, MARKER, SPLIT, 60, 0, c1,
+        expect_error="penalty must be positive"))
+    check("error: penalty above the bond cap", lambda: open_case(
+        s1, LABEL, MARKER, SPLIT, 60, 2500, c1,
+        expect_error="penalty exceeds the bond penalty cap"))
+    check("error: penalty above the free bond", lambda: open_case(
+        s1, LABEL, MARKER, SPLIT, 60, 4100, c1,
+        expect_error="penalty exceeds the controller's free bond"))
 
-    print("      waiting 6s for the remediation window to close ...", flush=True)
-    time.sleep(6)
-    check("view: is_overdue (after window)", lambda: eq(h.read("is_overdue", [state["case_b"]]), True))
+    def create_case1():
+        open_case(s1, LABEL, MARKER, SPLIT, 90, 1000, c1)
+        row = case_of(0)
+        eq(row["state"], "open", "state")
+        eq(row["controller"], str(c1.address), "bound controller")
+        eq(row["subject"], str(s1.address), "bound subject")
+        eq(row["subject_label"], LABEL)
+        eq(row["marker"], MARKER)
+        eq(row["source_url"], SPLIT)
+        eq(row["window_seconds"], 90)
+        eq(row["penalty"], 1000)
+        eq(row["deadline"], row["opened_at"] + 90)
+        eq(len(row["replay_key"]), 64, "sha256 replay key")
+        eq(h.read("has_obligation", [row["replay_key"]]), True)
+        eq(controller_of(c1)["locked"], 1000, "penalty locked")
+        eq(controller_of(c1)["available"], 3000, "available bond")
+        state["c1b"] = row["replay_key"]
+        return "case=0 deadline=%d" % row["deadline"]
+    check("write: c1 declares a bound obligation", create_case1)
 
-    def verify_violation():
-        h.write("verify_erasure", [state["case_b"]])
-        case = h.read("get_case", [state["case_b"]])
-        eq(case["state"], "violation", "state")
-        eq(case["marker_found"], True, "marker_found")
-        eq(h.read("get_claimable", [state["case_b"]]), PENALTY)
-        return "penalty=%s confidence=%s" % (case["penalty"], case["confidence"])
-    check("write: verify_erasure (violation)", verify_violation)
+    check("error: identical obligation is replayed", lambda: open_case(
+        s1, LABEL, MARKER, SPLIT, 90, 1000, c1,
+        expect_error="obligation already declared (replay rejected)"))
+    check("state: replay left exactly one case and lock", lambda: eq(
+        (int(h.read("get_case_count")), controller_of(c1)["locked"]), (1, 1000)))
 
-    check("view: controller violations", lambda: eq(
-        h.read("get_controller", [controller.address])["violations"], 1))
-    check("view: bond debited", lambda: eq(
-        h.read("get_controller", [controller.address])["bond"], BOND + TOP_UP - PENALTY))
+    # -- authorization and deadline ---------------------------------------
 
-    def claim():
-        h.write("claim_penalty", [state["case_b"]], account=subject)
-        case = h.read("get_case", [state["case_b"]])
-        eq(case["state"], "paying", "state")
-        eq(case["penalty_paid"], False, "penalty_paid")
-        eq(h.read("get_claimable", [state["case_b"]]), 0)
-        state["payout_b"] = case["payout_id"]
-        payout = h.read("get_payout", [state["payout_b"]])
-        eq(payout["status"], "pending", "payout status")
-        eq(payout["amount"], PENALTY, "payout amount")
-        eq(payout["recipient"], subject.address, "payout recipient")
-        return "pending payout %s for %s wei" % (state["payout_b"], PENALTY)
-    check("write: claim_penalty (pending)", claim)
-    check("error: retry before cooldown", lambda: h.write(
-        "retry_payout", [state["payout_b"]], account=subject,
-        expect_error="cooldown"))
-    check("error: double claim", lambda: h.write(
-        "claim_penalty", [state["case_b"]], account=subject, expect_error="no penalty"))
-    check("error: claim by outsider", lambda: h.write(
-        "claim_penalty", [state["case_b"]], account=outsider, expect_error="no penalty"))
-    check("error: confirm by non-recipient", lambda: h.write(
-        "confirm_payout", [state["payout_b"]], account=outsider,
-        expect_error="only the payout recipient"))
+    check("error: verify before the deadline", lambda: h.write(
+        "verify_erasure", ["0"], account=x1, expect_error="obligation window has not elapsed yet"))
+    check("error: non-controller records remediation", lambda: h.write(
+        "record_remediation", ["0", "Removed the register entry"], account=x1,
+        expect_error="only the controller can record remediation"))
+    check("write: controller records remediation", lambda: h.write(
+        "record_remediation", ["0", "Removed the register entry on 2026-05-04"], account=c1))
+    check("state: remediation note bound to the case", lambda: eq(
+        h.read("get_case", ["0"])["remediation_note"],
+        "Removed the register entry on 2026-05-04"))
+    check("error: controller cannot cancel the subject obligation", lambda: h.write(
+        "cancel_case", ["0"], account=c1, expect_error="only the bound subject can cancel"))
+    check("error: penalty not claimable on an open case", lambda: h.write(
+        "claim_penalty", ["0"], account=s1, expect_error="no penalty is claimable"))
+    # -- deterministic evidence probes (inline tags and fabricated quotes) --
 
-    def confirm_penalty():
-        h.write("confirm_payout", [state["payout_b"]], account=subject)
-        eq(h.read("get_payout", [state["payout_b"]])["status"], "delivered")
-        case = h.read("get_case", [state["case_b"]])
-        eq(case["state"], "paid")
-        eq(case["penalty_paid"], True)
-        return "delivery confirmed, case settled"
-    check("write: confirm_payout", confirm_penalty)
-    check("error: double confirm", lambda: h.write(
-        "confirm_payout", [state["payout_b"]], account=subject,
-        expect_error="already delivered"))
-    check("error: retry after delivery", lambda: h.write(
-        "retry_payout", [state["payout_b"]], account=subject,
-        expect_error="already delivered"))
+    def probe(url, marker, quote):
+        before = int(h.read("get_probe_count"))
+        h.write("probe_marker", [url, marker, quote], account=x1)
+        eq(int(h.read("get_probe_count")), before + 1, "probe recorded")
+        return h.read("get_probe", [str(before)])
 
-    # --- erased flow: marker absent --------------------------------------
-    def open_erased():
-        h.write(
-            "open_case",
-            [controller.address, "Alice Subject", "ACME-LEAKED-KEY-9911ZZ",
-             "https://example.com", WINDOW_SHORT, PENALTY_SMALL],
-            account=subject,
-        )
-        state["case_c"] = str(h.read("get_case_count") - 1)
-        return "case=%s" % state["case_c"]
-    check("write: open_case (absent marker)", open_erased)
+    def probe_split():
+        row = probe(SPLIT, MARKER, "Record for John Smith is listed below.")
+        eq((row["found"], row["quote_occurs"]), (True, True), "inline tags cannot split the marker")
+        eq(row["quote"], "Record for John Smith is listed below.")
+        eq(row["chars"] > 0, True)
+        return "split marker found, quote occurs"
+    check("probe: Jo<b>hn</b> Sm<i>i</i>th normalizes to the marker", probe_split)
 
-    print("      waiting 6s for the remediation window to close ...", flush=True)
-    time.sleep(6)
+    def probe_fabricated():
+        row = probe(SPLIT, MARKER, "John Smith was erased by court order in 2019.")
+        eq(row["found"], True, "marker still found")
+        eq(row["quote_occurs"], False, "fabricated quote does not occur")
+        return "unsupported quote rejected"
+    check("probe: fabricated quote is not in the fetched text", probe_fabricated)
 
-    def verify_erased():
-        h.write("verify_erasure", [state["case_c"]])
-        case = h.read("get_case", [state["case_c"]])
-        eq(case["state"], "erased", "state")
-        eq(case["marker_found"], False, "marker_found")
-        eq(h.read("get_claimable", [state["case_c"]]), 0)
-        return "no exposure found"
-    check("write: verify_erasure (erased)", verify_erased)
+    def probe_clean_quote():
+        row = probe(CLEAN, MARKER, "This release notes page contains no personal data and no individual names.")
+        eq(row["found"], False, "marker absent on the clean page")
+        eq(row["quote_occurs"], True, "verbatim quote occurs")
+        return "clean page, quote occurs"
+    check("probe: clean page has no marker but a real quote", probe_clean_quote)
 
-    # --- bond withdrawal / views -----------------------------------------
-    def withdraw():
-        before = h.read("get_controller", [controller.address])["bond"]
-        h.write("withdraw_bond", [1000], account=controller)
-        eq(h.read("get_controller", [controller.address])["bond"], before - 1000)
-        payouts = h.read("get_payout_count")
-        payout = h.read("get_payout", [str(payouts - 1)])
-        eq(payout["status"], "pending", "payout status")
-        eq(payout["amount"], 1000, "payout amount")
-        eq(payout["reason"], "bond", "payout reason")
-        state["payout_w"] = str(payouts - 1)
-        return "1000 wei pending as payout %s" % state["payout_w"]
-    check("write: withdraw_bond (pending)", withdraw)
-    def confirm_withdraw():
-        h.write("confirm_payout", [state["payout_w"]], account=controller)
-        eq(h.read("get_payout", [state["payout_w"]])["status"], "delivered")
-        return "bond payout delivered"
-    check("write: confirm withdraw payout", confirm_withdraw)
-    check("error: withdraw above free bond", lambda: h.write(
-        "withdraw_bond", [10 ** 9], account=controller, expect_error="free bond"))
-    check("error: withdraw by stranger", lambda: h.write(
-        "withdraw_bond", [1], account=outsider, expect_error="not registered"))
+    def probe_clean_fabricated():
+        row = probe(CLEAN, MARKER, "John Smith appears on this page.")
+        eq((row["found"], row["quote_occurs"]), (False, False), "neither marker nor quote")
+        return "clean page, fabricated quote rejected"
+    check("probe: fabricated quote on a clean page is rejected", probe_clean_fabricated)
 
-    # --- stale-case escape hatch -----------------------------------------
+    # -- case 0: authenticated violation, one penalty payout ---------------
+
+    def verify_case0():
+        wait_until(case_of(0)["deadline"], "case 0 deadline")
+        eq(h.read("is_overdue", ["0"]), True)
+        h.write("verify_erasure", ["0"], account=x1)
+        row = case_of(0)
+        eq(row["state"], "violation", "state")
+        eq(row["marker_found"], True, "marker found")
+        eq(row["confidence"], 100, "deterministic confidence")
+        eq("john smith" in row["evidence_excerpt"], True, "excerpt quotes the fetched page")
+        eq(controller_of(c1)["locked"], 1000, "penalty stays locked")
+        eq(int(h.read("get_claimable", ["0"])), 1000)
+        eq(bind(0)["replay_key"], state["c1b"], "binding replay key stable")
+        eq((bind(0)["subject"], bind(0)["marker"], bind(0)["penalty"]),
+           (str(s1.address), MARKER, 1000), "bound fields immutable")
+        state["case0_checks"] = row["checks"]
+        return "violation on the authenticated case"
+    check("write: permissionless verify confirms the violation", verify_case0)
+
+    check("error: verify is one shot per case", lambda: h.write(
+        "verify_erasure", ["0"], account=x1, expect_error="case is not open"))
+    check("error: stranger cannot claim the penalty", lambda: h.write(
+        "claim_penalty", ["0"], account=x1, expect_error="only the bound data subject can claim the penalty"))
+
+    def claim_penalty0():
+        count_before = int(h.read("get_payout_count"))
+        h.write("claim_penalty", ["0"], account=s1)
+        eq(int(h.read("get_payout_count")), count_before + 1, "exactly one payout")
+        payout = h.read("get_payout", [str(count_before)])
+        eq((payout["recipient"], payout["amount"], payout["status"], payout["reason"]),
+           (str(s1.address), 1000, "pending", "penalty:0"))
+        row = case_of(0)
+        eq((row["claim_requested"], row["penalty_paid"]), (True, False))
+        eq(controller_of(c1)["bond"], 3000, "bond debited once")
+        eq(controller_of(c1)["locked"], 0, "lock released on claim")
+        eq(int(h.read("get_claimable", ["0"])), 0)
+        state["payout0"] = str(count_before)
+        return "penalty payout pending"
+    check("write: subject claims the 1000 penalty once", claim_penalty0)
+
+    check("error: duplicate penalty claim", lambda: h.write(
+        "claim_penalty", ["0"], account=s1, expect_error="penalty already requested"))
+    check("guard: pending penalty transfer is never re-emitted", lambda: h.write(
+        "retry_payout", [state["payout0"]], account=s1, expect_error="never re-emitted"))
+    check("error: stranger confirms the penalty payout", lambda: h.write(
+        "confirm_payout", [state["payout0"]], account=x1,
+        expect_error="only the payout recipient can confirm it"))
+    check("write: subject confirms delivery", lambda: h.write(
+        "confirm_payout", [state["payout0"]], account=s1))
+    check("state: confirmed penalty is settled and closed", lambda: eq(
+        (case_of(0)["state"], case_of(0)["penalty_paid"],
+         h.read("get_payout", [state["payout0"]])["status"]),
+        ("paid", True, "delivered")))
+    check("guard: confirmed penalty cannot be retried", lambda: h.write(
+        "retry_payout", [state["payout0"]], account=s1, expect_error="never re-emitted"))
+    check("error: paid case cannot be claimed again", lambda: h.write(
+        "claim_penalty", ["0"], account=s1, expect_error="no penalty is claimable"))
+    check("error: paid case cannot be cancelled", lambda: h.write(
+        "cancel_case", ["0"], account=s1, expect_error="case is not open"))
+
+    # -- case 1: clean page -> erased, bond released -----------------------
+
+    def open_clean():
+        open_case(s2, "Release Notes", MARKER, CLEAN, 25, 250, c2)
+        cid = str(int(h.read("get_case_count")) - 1)
+        row = case_of(cid)
+        eq((row["state"], row["penalty"], row["source_url"]), ("open", 250, CLEAN))
+        eq(controller_of(c2)["locked"], 250, "penalty locked")
+        state["clean"] = cid
+        return "case=%s" % cid
+    check("write: c2 opens a 250-unit obligation on a clean page", open_clean)
+
+    def verify_clean():
+        cid = state["clean"]
+        wait_until(case_of(cid)["deadline"], "clean case deadline")
+        h.write("verify_erasure", [cid], account=x2)
+        row = case_of(cid)
+        eq(row["state"], "erased", "clean page is erased")
+        eq(row["marker_found"], False)
+        eq(controller_of(c2)["locked"], 0, "bond released")
+        eq(controller_of(c2)["available"], 500)
+        eq(int(h.read("get_claimable", [cid])), 0)
+        return "erased, 0 claimable"
+    check("write: AI-backed verify finds the page clean and erases the case", verify_clean)
+
+    check("error: erased case pays nothing", lambda: h.write(
+        "claim_penalty", [state["clean"]], account=s2, expect_error="no penalty is claimable"))
+    check("error: erased case cannot be re-verified", lambda: h.write(
+        "verify_erasure", [state["clean"]], account=x2, expect_error="case is not open"))
+
+    # -- case 2: stale obligation released by anyone after deadline+grace --
+
     def open_stale():
-        h.write(
-            "open_case",
-            [controller.address, "Stale Subject", "Example Domain", "https://example.com",
-             1, PENALTY_SMALL],
-            account=subject,
-        )
-        state["case_d"] = str(h.read("get_case_count") - 1)
-        return "case=%s window=1s grace=10s" % state["case_d"]
-    check("write: open_case (stale candidate)", open_stale)
+        open_case(s3, LABEL, MARKER, SPLIT, 20, 500, c1)
+        cid = str(int(h.read("get_case_count")) - 1)
+        eq(case_of(cid)["deadline"] > 0, True)
+        eq(controller_of(c1)["locked"], 500)
+        state["stale"] = cid
+        return "case=%s deadline=%s" % (cid, case_of(cid)["deadline"])
+    check("write: c1 opens a 20-second stale probe case", open_stale)
 
-    def open_fresh():
-        h.write(
-            "open_case",
-            [controller.address, "Fresh Subject", "Example Domain", "https://example.com",
-             120, PENALTY_SMALL],
-            account=subject,
-        )
-        state["case_e"] = str(h.read("get_case_count") - 1)
-        return "case=%s window=120s" % state["case_e"]
-    check("write: open_case (fresh control)", open_fresh)
-    check("error: release before stale grace", lambda: h.write(
-        "release_expired_case", [state["case_e"]], account=controller,
-        expect_error="stale grace"))
-    check("error: release by non-controller", lambda: h.write(
-        "release_expired_case", [state["case_d"]], account=subject,
-        expect_error="only the controller"))
+    # -- case 3: subject cancels its own obligation ------------------------
 
-    print("      waiting 13s for deadline + stale grace ...", flush=True)
-    time.sleep(13)
+    def cancel_own():
+        open_case(s4, LABEL, MARKER, SPLIT, 60, 300, c1)
+        cid = str(int(h.read("get_case_count")) - 1)
+        h.write("cancel_case", [cid], account=x1, expect_error="only the bound subject can cancel")
+        h.write("cancel_case", [cid], account=s4)
+        row = case_of(cid)
+        eq((row["state"], row["finding"]), ("cancelled", "subject cancelled the obligation"))
+        eq(controller_of(c1)["locked"], 500, "only the stale lock remains")
+        eq(int(h.read("get_claimable", [cid])), 0)
+        state["cancelled"] = cid
+        return "cancelled, lock released"
+    check("write: bound subject cancels only its own obligation", cancel_own)
+
+    # -- case 4: violation, disown recovers the funds, no double pay -------
+
+    def disown_case():
+        open_case(s5, LABEL, MARKER, SPLIT, 20, 400, c1)
+        cid = str(int(h.read("get_case_count")) - 1)
+        wait_until(case_of(cid)["deadline"], "disown case deadline")
+        h.write("verify_erasure", [cid], account=x1)
+        eq(case_of(cid)["state"], "violation", "state")
+        before = int(h.read("get_payout_count"))
+        h.write("claim_penalty", [cid], account=s5)
+        pid = str(before)
+        eq(int(h.read("get_payout_count")), before + 1)
+        eq(h.read("get_payout", [pid])["status"], "pending")
+        h.write("disown_payout", [pid], account=x1,
+                expect_error="only the payout recipient can disown it")
+        h.write("disown_payout", [pid], account=s5)
+        payout = h.read("get_payout", [pid])
+        eq((payout["status"], payout["amount"]), ("failed", 400))
+        row = case_of(cid)
+        eq((row["renounced"], row["penalty_paid"]), (True, False))
+        eq(controller_of(c1)["bond"], 3000, "funds returned to the same bond")
+        eq(controller_of(c1)["locked"], 500, "only the stale lock remains")
+        h.write("confirm_payout", [pid], account=s5, expect_error="payout was disowned")
+        h.write("claim_penalty", [cid], account=s5, expect_error="penalty was renounced")
+        h.write("retry_payout", [pid], account=s5, expect_error="never re-emitted")
+        return "recovered at fund level, never re-emitted"
+    check("write: disown returns a failed penalty and blocks a second claim", disown_case)
+
+    # -- stale release after the grace window ------------------------------
 
     def release_stale():
-        before = h.read("get_available_bond", [controller.address])
-        h.write("release_expired_case", [state["case_d"]], account=controller)
-        eq(h.read("get_case_state", [state["case_d"]]), "expired")
-        eq(h.read("get_available_bond", [controller.address]), before + PENALTY_SMALL)
-        return "locked %s wei released" % PENALTY_SMALL
-    check("write: release_expired_case", release_stale)
-    check("error: verify a released case", lambda: h.write(
-        "verify_erasure", [state["case_d"]], expect_error="case is not open"))
-    check("error: release a released case", lambda: h.write(
-        "release_expired_case", [state["case_d"]], account=controller,
-        expect_error="case is not open"))
+        cid = state["stale"]
+        row = case_of(cid)
+        wait_until(int(row["deadline"]) + STALE_GRACE, "stale grace window", extra=3)
+        h.write("release_expired_case", [cid], account=x1)
+        row = case_of(cid)
+        eq((row["state"], row["stale_released"]), ("expired", True))
+        eq(controller_of(c1)["locked"], 0, "stale lock released")
+        eq(h.read("get_accounting")["locked"], 0)
+        h.write("release_expired_case", [cid], account=x1, expect_error="case is not open")
+        h.write("verify_erasure", [cid], account=x1, expect_error="case is not open")
+        return "expired and released"
+    check("write: permissionless stale release refunds the lock", release_stale)
 
-    check("view: unknown case", lambda: eq(h.read("get_case", ["999999"]), {}))
-    check("view: unknown case state", lambda: eq(h.read("get_case_state", ["999999"]), ""))
-    check("view: unknown controller", lambda: eq(h.read("get_controller", [outsider.address]), {}))
-    check("error: verify unknown case", lambda: h.write(
-        "verify_erasure", ["999999"], expect_error="unknown case_id"))
+    # -- withdrawal and final conservation --------------------------------
 
-    final = h.read("get_controller", [controller.address])
-    print("\ncontroller record:", json.dumps(final, indent=2))
+    def withdraw():
+        available = controller_of(c1)["available"]
+        h.write("withdraw_bond", [0], account=c1, expect_error="amount must be positive")
+        h.write("withdraw_bond", [available + 1], account=c1,
+                expect_error="amount exceeds the free bond")
+        before = int(h.read("get_payout_count"))
+        h.write("withdraw_bond", [100], account=c1)
+        pid = str(before)
+        payout = h.read("get_payout", [pid])
+        eq((payout["amount"], payout["recipient"], payout["status"]), (100, str(c1.address), "pending"))
+        eq(payout["reason"], "bond:%s" % c1.address)
+        eq(controller_of(c1)["bond"], available - 100, "bond debited")
+        h.write("confirm_payout", [pid], account=c1)
+        eq(h.read("get_payout", [pid])["status"], "delivered")
+        state["withdraw"] = pid
+        return "withdrew 100 from the free bond"
+    check("write: controller withdraws free bond exactly once", withdraw)
 
-    total = len(PASSED) + len(FAILED)
-    print("\n%d/%d checks passed" % (len(PASSED), total))
+    def final_state():
+        acc = h.read("get_accounting")
+        eq(acc["balanced"], True, "balanced")
+        eq(acc["received"], 4500, "received")
+        eq(acc["received"], acc["free_bonds"] + acc["allocated"], "received == free + allocated")
+        eq(acc["allocated"], acc["pending"] + acc["paid"], "allocated == pending + paid")
+        eq((acc["pending"], acc["paid"]), (0, 1100), "no pending, 1100 paid")
+        eq(str(h.read("get_case_state", ["0"])), "paid")
+        eq(h.read("has_obligation", [state["c1b"]]), True)
+        eq(int(h.read("get_probe_count")), 4, "four evidence probes recorded")
+        eq(int(h.read("get_payout_count")), 2, "exactly two payouts on the whole contract")
+        eq(controller_of(c2)["bond"], 500, "c2 bond untouched")
+        return "received=%d free=%d paid=%d balanced=%s" % (
+            acc["received"], acc["free_bonds"], acc["paid"], acc["balanced"])
+    check("accounting: every unit conserved, no double payout", final_state)
+
+    elapsed = int(time.time() - START)
+    print(flush=True)
+    print("checks passed: %d" % len(PASSED))
+    print("checks failed: %d" % len(FAILED))
+    print("elapsed      : %ds" % elapsed)
+    print("explorer     : https://explorer-studio.genlayer.com/address/" + address)
     if FAILED:
-        for name, err in FAILED:
-            print("  failed:", name, "->", err[:300])
+        for name, error in FAILED:
+            print("  FAILED %s: %s" % (name, error))
         return 1
+    print("ERASURE_PROOF_SUITE: all %d checks passed" % len(PASSED))
     return 0
 
 
