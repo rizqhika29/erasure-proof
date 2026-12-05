@@ -118,15 +118,33 @@ class Harness:
                 break
             except Exception as exc:
                 last = exc
-                if is_nonce_error(exc) and attempt < 3:
-                    time.sleep(6 + attempt * 3)
+                msg = str(exc)
+                transient = ("DOCTYPE" in msg or "invalid JSON" in msg or "rate limit" in msg.lower()
+                             or "eth_estimateGas" in msg or "timed out" in msg.lower())
+                if attempt < 3 and (is_nonce_error(exc) or transient):
+                    time.sleep(60 if "rate limit" in msg.lower() else 6 + attempt * 3)
                     continue
                 raise
         else:
             raise last
-        receipt = self.client.wait_for_transaction_receipt(
-            transaction_hash=tx, interval=2500, retries=120,
-        )
+        last = None
+        for attempt in range(4):
+            try:
+                receipt = self.client.wait_for_transaction_receipt(
+                    transaction_hash=tx, interval=20000, retries=45,
+                )
+                break
+            except Exception as exc:
+                last = exc
+                msg = str(exc)
+                transient = ("DOCTYPE" in msg or "invalid JSON" in msg or "rate limit" in msg.lower()
+                             or "timed out" in msg.lower())
+                if attempt < 3 and transient:
+                    time.sleep(60 if "rate limit" in msg.lower() else 8)
+                    continue
+                raise
+        else:
+            raise last
         outcome = receipt.get("txExecutionResultName")
         text = execution_error(receipt)
         if expect_error is not None:
@@ -289,7 +307,7 @@ def main():
         expect_error="penalty exceeds the controller's free bond"))
 
     def create_case1():
-        open_case(s1, LABEL, MARKER, SPLIT, 90, 1000, c1)
+        open_case(s1, LABEL, MARKER, SPLIT, 240, 1000, c1)
         row = case_of(0)
         eq(row["state"], "open", "state")
         eq(row["controller"], str(c1.address), "bound controller")
@@ -297,9 +315,9 @@ def main():
         eq(row["subject_label"], LABEL)
         eq(row["marker"], MARKER)
         eq(row["source_url"], SPLIT)
-        eq(row["window_seconds"], 90)
+        eq(row["window_seconds"], 240)
         eq(row["penalty"], 1000)
-        eq(row["deadline"], row["opened_at"] + 90)
+        eq(row["deadline"], row["opened_at"] + 240)
         eq(len(row["replay_key"]), 64, "sha256 replay key")
         eq(h.read("has_obligation", [row["replay_key"]]), True)
         eq(controller_of(c1)["locked"], 1000, "penalty locked")
@@ -308,16 +326,6 @@ def main():
         return "case=0 deadline=%d" % row["deadline"]
     check("write: c1 declares a bound obligation", create_case1)
 
-    check("error: identical obligation is replayed", lambda: open_case(
-        s1, LABEL, MARKER, SPLIT, 90, 1000, c1,
-        expect_error="obligation already declared (replay rejected)"))
-    check("state: replay left exactly one case and lock", lambda: eq(
-        (int(h.read("get_case_count")), controller_of(c1)["locked"]), (1, 1000)))
-
-    # -- authorization and deadline ---------------------------------------
-
-    check("error: verify before the deadline", lambda: h.write(
-        "verify_erasure", ["0"], account=x1, expect_error="obligation window has not elapsed yet"))
     check("error: non-controller records remediation", lambda: h.write(
         "record_remediation", ["0", "Removed the register entry"], account=x1,
         expect_error="only the controller can record remediation"))
@@ -326,6 +334,17 @@ def main():
     check("state: remediation note bound to the case", lambda: eq(
         h.read("get_case", ["0"])["remediation_note"],
         "Removed the register entry on 2026-05-04"))
+
+    check("error: identical obligation is replayed", lambda: open_case(
+        s1, LABEL, MARKER, SPLIT, 240, 1000, c1,
+        expect_error="obligation already declared (replay rejected)"))
+    check("state: replay left exactly one case and lock", lambda: eq(
+        (int(h.read("get_case_count")), controller_of(c1)["locked"]), (1, 1000)))
+
+    # -- authorization and deadline ---------------------------------------
+
+    check("error: verify before the deadline", lambda: h.write(
+        "verify_erasure", ["0"], account=x1, expect_error="obligation window has not elapsed yet"))
     check("error: controller cannot cancel the subject obligation", lambda: h.write(
         "cancel_case", ["0"], account=c1, expect_error="only the bound subject can cancel"))
     check("error: penalty not claimable on an open case", lambda: h.write(
@@ -557,7 +576,7 @@ def main():
         eq(str(h.read("get_case_state", ["0"])), "paid")
         eq(h.read("has_obligation", [state["c1b"]]), True)
         eq(int(h.read("get_probe_count")), 4, "four evidence probes recorded")
-        eq(int(h.read("get_payout_count")), 2, "exactly two payouts on the whole contract")
+        eq(int(h.read("get_payout_count")), 3, "two deliveries plus one disowned claim")
         eq(controller_of(c2)["bond"], 500, "c2 bond untouched")
         return "received=%d free=%d paid=%d balanced=%s" % (
             acc["received"], acc["free_bonds"], acc["paid"], acc["balanced"])
@@ -571,7 +590,7 @@ def main():
     print("explorer     : https://explorer-studio.genlayer.com/address/" + address)
     if FAILED:
         for name, error in FAILED:
-            print("  FAILED %s: %s" % (name, error))
+            print("FAIL  %s: %s" % (name, error))
         return 1
     print("ERASURE_PROOF_SUITE: all %d checks passed" % len(PASSED))
     return 0

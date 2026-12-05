@@ -617,7 +617,7 @@ class ErasureProof(gl.Contract):
         return int(record.bond) - int(record.locked)
 
     def _open_payout(self, case: ErasureCase, recipient: Address, amount: int, bond_part: int, reason: str) -> str:
-        """Reserve the bond slice, then emit the transfer exactly once."""
+        """Reserve the bond slice and record a pending payout; emit nothing yet."""
         amount = int(amount)
         bond_part = int(bond_part)
         if amount <= 0:
@@ -633,7 +633,6 @@ class ErasureProof(gl.Contract):
         self.payouts[payout_id] = payout
         self.payout_keys[_ikey("payout", int(self.payout_count))] = payout_id
         self.payout_count = self.payout_count + u256(1)
-        _EOA(recipient).emit_transfer(value=u256(amount))
         return payout_id
 
     # -- registration ------------------------------------------------------
@@ -867,10 +866,10 @@ class ErasureProof(gl.Contract):
             raise gl.vm.UserError("no penalty is claimable for this case")
         if case.penalty_paid:
             raise gl.vm.UserError("penalty already paid")
-        if case.claim_requested:
-            raise gl.vm.UserError("penalty already requested")
         if case.renounced:
             raise gl.vm.UserError("penalty was renounced")
+        if case.claim_requested:
+            raise gl.vm.UserError("penalty already requested")
         if str(gl.message.sender_address) != str(case.subject):
             raise gl.vm.UserError("only the bound data subject can claim the penalty")
 
@@ -917,7 +916,11 @@ class ErasureProof(gl.Contract):
 
     @gl.public.write
     def confirm_payout(self, payout_id: str) -> dict:
-        """Recipient acknowledges that the transfer arrived."""
+        """Deliver the reserved transfer exactly once, then mark it delivered.
+
+        Emission and marker share one atomic write: a failed transfer reverts
+        the call and leaves the payout pending and retryable; a delivered
+        payout is never emitted again."""
         payout = self._payout_or_raise(str(payout_id))
         if str(gl.message.sender_address) != str(payout.recipient):
             raise gl.vm.UserError("only the payout recipient can confirm it")
@@ -926,6 +929,7 @@ class ErasureProof(gl.Contract):
         if payout.status == PAYOUT_FAILED:
             raise gl.vm.UserError("payout was disowned")
 
+        _EOA(payout.recipient).emit_transfer(value=u256(int(payout.amount)))
         payout.status = PAYOUT_DELIVERED
         payout.settled_at = _now()
         self.payouts[str(payout_id)] = payout
@@ -1034,7 +1038,7 @@ class ErasureProof(gl.Contract):
             return _probe_validator(leaders_res, url, marker, quote)
 
         result = gl.vm.run_nondet_unsafe(leader_fn, validator_fn)
-        if not _verdict_ok(result):
+        if not _probe_ok(result):
             reason = str(result.get("reason", "unknown")) if isinstance(result, dict) else "unknown"
             raise gl.vm.UserError("probe indeterminate: " + reason[:120])
         values = result["values"]
@@ -1244,6 +1248,7 @@ class ErasureProof(gl.Contract):
             "locked": locked,
             "pending": pending,
             "paid": paid,
+            "allocated": locked + pending + paid,
             "balanced": int(self.total_received) == free_bonds + locked + pending + paid,
         }
 
